@@ -1,252 +1,348 @@
 # --- tredje försöket till att rita upp vågform från Rigol 1054z på skärmen ---
 # --- FUNKAR! Tack till Gemini AI ---
 
+import os
+import sys
 import socket
 import pygame
 
-# --- KONFIGURATION ---
-RIGOL_IP = "192.168.10.130"
+# --- CONFIGURATION & FILE HANDLING ---
 PORT = 5555
-BREDD, HOJD = 1200, 630
+WIDTH, HEIGHT = 1200, 630
+DEFAULT_IP = "192.168.10.130"
 
-TIDBAS_STEG = [
+# Locate base directory whether running as .py or packaged .exe
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CONFIG_FILE = os.path.join(BASE_DIR, "rigol_ip.txt")
+
+def load_ip():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                ip = f.read().strip()
+                if ip:
+                    return ip
+        except Exception:
+            pass
+    save_ip(DEFAULT_IP)
+    return DEFAULT_IP
+
+def save_ip(ip):
+    try:
+        with open(CONFIG_FILE, "w") as f:
+            f.write(ip.strip())
+    except Exception:
+        pass
+
+TIMEBASE_STEPS = [
     5e-9, 10e-9, 20e-9, 50e-9, 100e-9, 200e-9, 500e-9,
     1e-6, 2e-6, 5e-6, 10e-6, 20e-6, 50e-6, 100e-6, 200e-6, 500e-6,
     1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 50e-3, 100e-3, 200e-3, 500e-3,
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0
 ]
 
-VOLT_STEG = [
+VOLT_STEPS = [
     0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
     0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0
 ]
 
-KOPPLING_LAGEN = ["DC", "AC", "GND"]
+COUPLING_MODES = ["DC", "AC", "GND"]
 
-# --- 1. KOPPLA UPP MOT HÅRDVARAN ---
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(2.0)
-s.connect((RIGOL_IP, PORT))
+# --- GLOBAL STATE ---
+rigol_ip = load_ip()
+sock = None
+connected = False
+ip_input_active = False
+ip_buffer = rigol_ip
+error_msg = ""
 
-s.sendall(b":WAV:SOUR CHAN1\n")
-s.sendall(b":WAV:MODE NORM\n")
-s.sendall(b":WAV:FORM BYTE\n")
+current_time = 1e-3
+current_volt = 1.0
+current_trig = 0.0
+ch1_offset = 0.0
+ch1_coupling = "DC"
+latest_waveform = b""
+is_running = True
+status_text = "Starting..."
 
-# --- 2. HJÄLPFUNKTIONER FÖR HÅRDVARAN ---
-def fraga_skop(cmd):
-    s.sendall((cmd + "\n").encode())
-    return s.recv(1024).decode().strip()
+# --- NETWORKING WITH ANTI-HANG PROTECTION ---
+def connect_scope(ip):
+    global sock, connected, error_msg, status_text
+    if sock:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    try:
+        new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        new_sock.settimeout(0.8)  # Short timeout so Windows never freezes
+        new_sock.connect((ip, PORT))
+        new_sock.sendall(b":WAV:SOUR CHAN1\n:WAV:MODE NORM\n:WAV:FORM BYTE\n")
+        sock = new_sock
+        connected = True
+        error_msg = ""
+        status_text = f"Connected to {ip} | [I] Change IP | [Arrows] Volt/Time | [D] AC/DC | [T] Trig 50%"
+        sync_scope_status()
+        return True
+    except Exception:
+        sock = None
+        connected = False
+        error_msg = f"Could not reach {ip} (Timeout / No response)"
+        status_text = "No connection! Enter IP address and press ENTER, or ESC to quit."
+        return False
 
-def skicka_kommando(cmd, meddelande):
-    global status_text
-    s.sendall((cmd + "\n").encode())
-    status_text = f"Skickat: {meddelande} ({cmd})"
+def query_scope(cmd):
+    global connected
+    if not connected or not sock:
+        raise ConnectionError("Not connected")
+    sock.sendall((cmd + "\n").encode())
+    return sock.recv(1024).decode().strip()
 
-def hitta_narmaste_index(lista, varde):
-    return min(range(len(lista)), key=lambda i: abs(lista[i] - varde))
+def send_command(cmd, message):
+    global status_text, connected
+    if not connected or not sock:
+        return
+    try:
+        sock.sendall((cmd + "\n").encode())
+        status_text = f"Sent: {message} ({cmd})"
+    except Exception:
+        connected = False
+        status_text = "Lost connection to scope! Press [I] for IP or wait..."
 
-def formatera_enhet(varde, enhet):
-    tecken = "-" if varde < 0 else ""
-    v = abs(varde)
-    if v == 0:    return f"0 {enhet}"
-    if v < 1e-6:  return f"{tecken}{v*1e9:.1f} n{enhet}"
-    if v < 1e-3:  return f"{tecken}{v*1e6:.1f} u{enhet}"
-    if v < 1.0:   return f"{tecken}{v*1e3:.1f} m{enhet}"
-    return f"{tecken}{v:.2f} {enhet}"
-
-def hamta_vagform():
-    s.sendall(b":WAV:DATA?\n")
+def fetch_waveform():
+    global connected
+    if not connected or not sock:
+        return b""
+    sock.sendall(b":WAV:DATA?\n")
     data = b""
     while len(data) < 1212:
-        chunk = s.recv(2048)
+        chunk = sock.recv(2048)
         if not chunk:
-            break
+            raise ConnectionError("Connection broken")
         data += chunk
     return data[11:1211]
 
-def synka_skop_status():
-    global nuvarande_tid, nuvarande_volt, nuvarande_trig, ch1_offset, ch1_koppling
+def sync_scope_status():
+    global current_time, current_volt, current_trig, ch1_offset, ch1_coupling, connected
+    if not connected:
+        return
     try:
-        nuvarande_tid = float(fraga_skop(":TIM:MAIN:SCAL?"))
-        nuvarande_volt = float(fraga_skop(":CHAN1:SCAL?"))
-        nuvarande_trig = float(fraga_skop(":TRIG:EDG:LEV?"))
-        ch1_offset = float(fraga_skop(":CHAN1:OFFS?"))
-        ch1_koppling = fraga_skop(":CHAN1:COUP?")
+        current_time = float(query_scope(":TIM:MAIN:SCAL?"))
+        current_volt = float(query_scope(":CHAN1:SCAL?"))
+        current_trig = float(query_scope(":TRIG:EDG:LEV?"))
+        ch1_offset = float(query_scope(":CHAN1:OFFS?"))
+        ch1_coupling = query_scope(":CHAN1:COUP?")
     except Exception:
-        pass
+        connected = False
 
-# Läs in startvärden från skopet
-nuvarande_tid = 1e-3
-nuvarande_volt = 1.0
-nuvarande_trig = 0.0
-ch1_offset = 0.0
-ch1_koppling = "DC"
-senaste_vagform = b""
-synka_skop_status()
+def find_nearest_index(lst, value):
+    return min(range(len(lst)), key=lambda i: abs(lst[i] - value))
 
-# --- 3. INITIERING AV SKÄRMBUFFERT ---
+def format_unit(value, unit):
+    sign = "-" if value < 0 else ""
+    v = abs(value)
+    if v == 0:    return f"0 {unit}"
+    if v < 1e-6:  return f"{sign}{v*1e9:.1f} n{unit}"
+    if v < 1e-3:  return f"{sign}{v*1e6:.1f} u{unit}"
+    if v < 1.0:   return f"{sign}{v*1e3:.1f} m{unit}"
+    return f"{sign}{v:.2f} {unit}"
+
+# --- PYGAME INITIALIZATION ---
 pygame.init()
-skarm = pygame.display.set_mode((BREDD, HOJD))
-pygame.display.set_caption("Rigol DS1054Z - Live Rådata, AC/DC & Auto-Trigger")
-klocka = pygame.time.Clock()
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Rigol DS1054Z - Live Scope")
+clock = pygame.time.Clock()
 font = pygame.font.SysFont("consolas", 16)
-liten_font = pygame.font.SysFont("consolas", 13, bold=True)
+small_font = pygame.font.SysFont("consolas", 13, bold=True)
 hud_font = pygame.font.SysFont("consolas", 18, bold=True)
+large_font = pygame.font.SysFont("consolas", 24, bold=True)
 
-status_text = "[Pilar] Volt/Tid | [D] AC/DC/GND | [PgUp/PgDn] Trigger | [T] Centrera Trig (50%) | [SPACE] Run/Stop"
-ar_igang = True
-frame_raknare = 0
+# Try connecting on startup; open IP selector if unreachable
+if not connect_scope(rigol_ip):
+    ip_input_active = True
 
-# --- 4. HUVUDLOOP ---
-kor = True
-while kor:
+frame_counter = 0
+reconnect_counter = 0
+
+# --- MAIN LOOP ---
+running = True
+while running:
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
-            kor = False
-            
+            running = False
+
         elif event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_ESCAPE:
-                kor = False
-                
-            # --- VOLT/DIV (Upp / Ner) ---
-            elif event.key == pygame.K_UP:
-                idx = hitta_narmaste_index(VOLT_STEG, nuvarande_volt)
-                if idx < len(VOLT_STEG) - 1:
-                    nuvarande_volt = VOLT_STEG[idx + 1]
-                    skicka_kommando(f":CHAN1:SCAL {nuvarande_volt}", f"CH1 {formatera_enhet(nuvarande_volt, 'V/div')}")
-                    
-            elif event.key == pygame.K_DOWN:
-                idx = hitta_narmaste_index(VOLT_STEG, nuvarande_volt)
-                if idx > 0:
-                    nuvarande_volt = VOLT_STEG[idx - 1]
-                    skicka_kommando(f":CHAN1:SCAL {nuvarande_volt}", f"CH1 {formatera_enhet(nuvarande_volt, 'V/div')}")
-
-            # --- TIDBAS (Vänster / Höger) ---
-            elif event.key == pygame.K_RIGHT:
-                idx = hitta_narmaste_index(TIDBAS_STEG, nuvarande_tid)
-                if idx < len(TIDBAS_STEG) - 1:
-                    nuvarande_tid = TIDBAS_STEG[idx + 1]
-                    skicka_kommando(f":TIM:MAIN:SCAL {nuvarande_tid}", f"Tidbas {formatera_enhet(nuvarande_tid, 's/div')}")
-
-            elif event.key == pygame.K_LEFT:
-                idx = hitta_narmaste_index(TIDBAS_STEG, nuvarande_tid)
-                if idx > 0:
-                    nuvarande_tid = TIDBAS_STEG[idx - 1]
-                    skicka_kommando(f":TIM:MAIN:SCAL {nuvarande_tid}", f"Tidbas {formatera_enhet(nuvarande_tid, 's/div')}")
-
-            # --- D: Växla AC / DC / GND koppling ---
-            elif event.key == pygame.K_d:
-                nu_idx = KOPPLING_LAGEN.index(ch1_koppling) if ch1_koppling in KOPPLING_LAGEN else 0
-                ch1_koppling = KOPPLING_LAGEN[(nu_idx + 1) % len(KOPPLING_LAGEN)]
-                skicka_kommando(f":CHAN1:COUP {ch1_koppling}", f"CH1 Koppling: {ch1_koppling}")
-
-            # --- TRIGGER-NIVÅ (Page Up / Page Down eller Numpad +/-) ---
-            elif event.key in (pygame.K_PAGEUP, pygame.K_KP_PLUS):
-                steg = nuvarande_volt * 0.2
-                nuvarande_trig = round(nuvarande_trig + steg, 5)
-                skicka_kommando(f":TRIG:EDG:LEV {nuvarande_trig}", f"Trigger {formatera_enhet(nuvarande_trig, 'V')}")
-
-            elif event.key in (pygame.K_PAGEDOWN, pygame.K_KP_MINUS):
-                steg = nuvarande_volt * 0.2
-                nuvarande_trig = round(nuvarande_trig - steg, 5)
-                skicka_kommando(f":TRIG:EDG:LEV {nuvarande_trig}", f"Trigger {formatera_enhet(nuvarande_trig, 'V')}")
-
-            # --- T: Centrera Trigger exakt i mitten (50%) av vågformen oavsett AC/DC ---
-            elif event.key == pygame.K_t:
-                if len(senaste_vagform) > 0:
-                    # Hitta mittpunkten mellan topp och botten i rådatan (0-255)
-                    mitt_byte = (min(senaste_vagform) + max(senaste_vagform)) / 2.0
-                    # Rigol DS1054Z har 8 vertikala rutor och 256 steg (32 steg per ruta, 128 = skärmens mitt)
-                    rutor_fran_mitt = (mitt_byte - 128.0) / 32.0
-                    # Räkna om till verklig spänning (kompenserat för kanalens vertikala offset)
-                    nuvarande_trig = round((rutor_fran_mitt * nuvarande_volt) - ch1_offset, 5)
-                    skicka_kommando(f":TRIG:EDG:LEV {nuvarande_trig}", f"Trigger 50% ({formatera_enhet(nuvarande_trig, 'V')})")
+            # --- MODE 1: IP INPUT POPUP ACTIVE ---
+            if ip_input_active:
+                if event.key == pygame.K_ESCAPE:
+                    if connected:
+                        ip_input_active = False
+                    else:
+                        running = False
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    rigol_ip = ip_buffer.strip()
+                    save_ip(rigol_ip)
+                    status_text = f"Connecting to {rigol_ip}..."
+                    pygame.display.flip()
+                    if connect_scope(rigol_ip):
+                        ip_input_active = False
+                elif event.key == pygame.K_BACKSPACE:
+                    ip_buffer = ip_buffer[:-1]
                 else:
-                    nuvarande_trig = 0.0
-                    skicka_kommando(":TRIG:EDG:LEV 0", "Trigger nollställd (0V)")
+                    if event.unicode in "0123456789." and len(ip_buffer) < 15:
+                        ip_buffer += event.unicode
 
-            # --- ÖVRIGA TANGENTER ---
-            elif event.key == pygame.K_SPACE:
-                ar_igang = not ar_igang
-                skicka_kommando(":RUN" if ar_igang else ":STOP", "RUN" if ar_igang else "STOP")
-            elif event.key == pygame.K_a:
-                ar_igang = True
-                skicka_kommando(":AUT", "AUTO-skala")
-            elif event.key == pygame.K_s:
-                ar_igang = True
-                skicka_kommando(":SING", "SINGLE Trigger")
-            elif event.key == pygame.K_f:
-                skicka_kommando(":TFOR", "FORCE Trigger")
-            elif event.key == pygame.K_c:
-                skicka_kommando(":CLE", "CLEAR")
+            # --- MODE 2: NORMAL OSCILLOSCOPE CONTROL ---
+            else:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key == pygame.K_i:
+                    ip_input_active = True
+                    ip_buffer = rigol_ip
+                    error_msg = ""
+                elif event.key == pygame.K_UP:
+                    idx = find_nearest_index(VOLT_STEPS, current_volt)
+                    if idx < len(VOLT_STEPS) - 1:
+                        current_volt = VOLT_STEPS[idx + 1]
+                        send_command(f":CHAN1:SCAL {current_volt}", f"CH1 {format_unit(current_volt, 'V/div')}")
+                elif event.key == pygame.K_DOWN:
+                    idx = find_nearest_index(VOLT_STEPS, current_volt)
+                    if idx > 0:
+                        current_volt = VOLT_STEPS[idx - 1]
+                        send_command(f":CHAN1:SCAL {current_volt}", f"CH1 {format_unit(current_volt, 'V/div')}")
+                elif event.key == pygame.K_RIGHT:
+                    idx = find_nearest_index(TIMEBASE_STEPS, current_time)
+                    if idx < len(TIMEBASE_STEPS) - 1:
+                        current_time = TIMEBASE_STEPS[idx + 1]
+                        send_command(f":TIM:MAIN:SCAL {current_time}", f"Timebase {format_unit(current_time, 's/div')}")
+                elif event.key == pygame.K_LEFT:
+                    idx = find_nearest_index(TIMEBASE_STEPS, current_time)
+                    if idx > 0:
+                        current_time = TIMEBASE_STEPS[idx - 1]
+                        send_command(f":TIM:MAIN:SCAL {current_time}", f"Timebase {format_unit(current_time, 's/div')}")
+                elif event.key == pygame.K_d:
+                    cur_idx = COUPLING_MODES.index(ch1_coupling) if ch1_coupling in COUPLING_MODES else 0
+                    ch1_coupling = COUPLING_MODES[(cur_idx + 1) % len(COUPLING_MODES)]
+                    send_command(f":CHAN1:COUP {ch1_coupling}", f"CH1 Coupling: {ch1_coupling}")
+                elif event.key in (pygame.K_PAGEUP, pygame.K_KP_PLUS):
+                    current_trig = round(current_trig + (current_volt * 0.2), 5)
+                    send_command(f":TRIG:EDG:LEV {current_trig}", f"Trigger {format_unit(current_trig, 'V')}")
+                elif event.key in (pygame.K_PAGEDOWN, pygame.K_KP_MINUS):
+                    current_trig = round(current_trig - (current_volt * 0.2), 5)
+                    send_command(f":TRIG:EDG:LEV {current_trig}", f"Trigger {format_unit(current_trig, 'V')}")
+                elif event.key == pygame.K_t:
+                    if len(latest_waveform) > 0:
+                        mid_byte = (min(latest_waveform) + max(latest_waveform)) / 2.0
+                        divs_from_center = (mid_byte - 128.0) / 32.0
+                        current_trig = round((divs_from_center * current_volt) - ch1_offset, 5)
+                        send_command(f":TRIG:EDG:LEV {current_trig}", f"Trigger 50% ({format_unit(current_trig, 'V')})")
+                elif event.key == pygame.K_SPACE:
+                    is_running = not is_running
+                    send_command(":RUN" if is_running else ":STOP", "RUN" if is_running else "STOP")
+                elif event.key == pygame.K_a:
+                    is_running = True
+                    send_command(":AUT", "AUTO-scale")
+                elif event.key == pygame.K_s:
+                    is_running = True
+                    send_command(":SING", "SINGLE Trigger")
+                elif event.key == pygame.K_f:
+                    send_command(":TFOR", "FORCE Trigger")
+                elif event.key == pygame.K_c:
+                    send_command(":CLE", "CLEAR")
 
-    # Synka värdena från skopet var 30:e bildruta
-    frame_raknare += 1
-    if frame_raknare >= 30:
-        frame_raknare = 0
-        synka_skop_status()
+    # Background sync & auto-reconnect
+    if connected:
+        frame_counter += 1
+        if frame_counter >= 30:
+            frame_counter = 0
+            sync_scope_status()
+    elif not ip_input_active:
+        reconnect_counter += 1
+        if reconnect_counter >= 90:
+            reconnect_counter = 0
+            connect_scope(rigol_ip)
 
-    # Rensa skärmen
-    skarm.fill((10, 15, 20))
+    # --- RENDER SCREEN ---
+    screen.fill((10, 15, 20))
 
-    # Rita rutnätet (12x8 rutor, varje ruta är 75 px hög)
-    for x in range(0, BREDD, 100):
-        pygame.draw.line(skarm, (30, 40, 50), (x, 0), (x, 600))
+    # Grid
+    for x in range(0, WIDTH, 100):
+        pygame.draw.line(screen, (30, 40, 50), (x, 0), (x, 600))
     for y in range(0, 601, 75):
-        pygame.draw.line(skarm, (30, 40, 50), (0, y), (BREDD, y))
+        pygame.draw.line(screen, (30, 40, 50), (0, y), (WIDTH, y))
 
-    # --- RITA 0V-NOLLREFERENSEN (Vänsterkant + streckad linje) ---
-    noll_y = 300 - int((ch1_offset / nuvarande_volt) * 75)
-    noll_y = max(8, min(592, noll_y))
-    
-    for x in range(0, BREDD, 16):
-        pygame.draw.line(skarm, (60, 65, 45), (x, noll_y), (x + 8, noll_y), 1)
-    pygame.draw.polygon(skarm, (255, 220, 0), [(0, noll_y - 7), (14, noll_y), (0, noll_y + 7)])
-    noll_etikett = liten_font.render(f"0V ({ch1_koppling})", True, (255, 220, 0))
-    skarm.blit(noll_etikett, (18, noll_y - 8))
+    # 0V Ground Reference Line
+    zero_y = max(8, min(592, 300 - int((ch1_offset / current_volt) * 75)))
+    for x in range(0, WIDTH, 16):
+        pygame.draw.line(screen, (60, 65, 45), (x, zero_y), (x + 8, zero_y), 1)
+    pygame.draw.polygon(screen, (255, 220, 0), [(0, zero_y - 7), (14, zero_y), (0, zero_y + 7)])
+    screen.blit(small_font.render(f"0V ({ch1_coupling})", True, (255, 220, 0)), (18, zero_y - 8))
 
-    # --- RITA TRIGGER-NIVÅN (Högerkant) ---
-    trig_y = 300 - int(((nuvarande_trig + ch1_offset) / nuvarande_volt) * 75)
-    trig_y = max(5, min(595, trig_y))
-    pygame.draw.line(skarm, (90, 50, 20), (0, trig_y), (BREDD, trig_y), 1)
-    pygame.draw.polygon(skarm, (255, 140, 0), [(BREDD, trig_y), (BREDD - 14, trig_y - 7), (BREDD - 14, trig_y + 7)])
+    # Trigger Level Line
+    trig_y = max(5, min(595, 300 - int(((current_trig + ch1_offset) / current_volt) * 75)))
+    pygame.draw.line(screen, (90, 50, 20), (0, trig_y), (WIDTH, trig_y), 1)
+    pygame.draw.polygon(screen, (255, 140, 0), [(WIDTH, trig_y), (WIDTH - 14, trig_y - 7), (WIDTH - 14, trig_y + 7)])
 
-    # --- HÄMTA OCH RITA VÅGFORMEN ---
-    try:
-        bytes_data = hamta_vagform()
-        if len(bytes_data) > 0:
-            senaste_vagform = bytes_data
-        punkter = []
-        for x, varde in enumerate(bytes_data):
-            y = 600 - int((varde / 255.0) * 600)
-            punkter.append((x, y))
+    # Fetch & draw waveform (with anti-hang protection)
+    if connected and not ip_input_active:
+        try:
+            bytes_data = fetch_waveform()
+            if len(bytes_data) > 0:
+                latest_waveform = bytes_data
+        except Exception:
+            connected = False
+            status_text = f"Lost connection to {rigol_ip}! Reconnecting... (Press [I] to change IP)"
 
-        if len(punkter) > 1:
-            pygame.draw.lines(skarm, (255, 220, 0), False, punkter, 2)
-    except Exception:
-        pass
+    if len(latest_waveform) > 1:
+        points = [(x, 600 - int((v / 255.0) * 600)) for x, v in enumerate(latest_waveform)]
+        trace_color = (255, 220, 0) if connected else (120, 110, 60)
+        pygame.draw.lines(screen, trace_color, False, points, 2)
 
-    # --- RITA HUD UPPE TILL VÄNSTER ---
-    kopp_farg = (100, 255, 140) if ch1_koppling == "DC" else (100, 220, 255) if ch1_koppling == "AC" else (255, 100, 100)
-    
-    hud_volt = hud_font.render(f"CH1: {formatera_enhet(nuvarande_volt, 'V/div')}", True, (255, 220, 0))
-    hud_kopp = hud_font.render(f"[{ch1_koppling}]", True, kopp_farg)
-    hud_tid  = hud_font.render(f"TID: {formatera_enhet(nuvarande_tid, 's/div')}", True, (200, 210, 220))
-    hud_trig = hud_font.render(f"TRIG: {formatera_enhet(nuvarande_trig, 'V')}", True, (255, 140, 0))
-    
-    skarm.blit(hud_volt, (15, 12))
-    skarm.blit(hud_kopp, (195, 12))
-    skarm.blit(hud_tid,  (265, 12))
-    skarm.blit(hud_trig, (465, 12))
+    # Top-left HUD
+    coup_color = (100, 255, 140) if ch1_coupling == "DC" else (100, 220, 255) if ch1_coupling == "AC" else (255, 100, 100)
+    screen.blit(hud_font.render(f"CH1: {format_unit(current_volt, 'V/div')}", True, (255, 220, 0)), (15, 12))
+    screen.blit(hud_font.render(f"[{ch1_coupling}]", True, coup_color), (195, 12))
+    screen.blit(hud_font.render(f"TIME: {format_unit(current_time, 's/div')}", True, (200, 210, 220)), (265, 12))
+    screen.blit(hud_font.render(f"TRIG: {format_unit(current_trig, 'V')}", True, (255, 140, 0)), (465, 12))
 
-    # --- RITA STATUSRADEN LÄNGST NER ---
-    pygame.draw.rect(skarm, (25, 30, 40), (0, 600, BREDD, 30))
-    text_yta = font.render(status_text, True, (180, 220, 255))
-    skarm.blit(text_yta, (10, 607))
+    # Top-right IP & connection status
+    ip_color = (100, 255, 140) if connected else (255, 90, 90)
+    ip_status = f"IP: {rigol_ip} {'[ONLINE]' if connected else '[OFFLINE]'}"
+    screen.blit(font.render(ip_status, True, ip_color), (WIDTH - 260, 14))
+
+    # --- IP SELECTOR POPUP ---
+    if ip_input_active:
+        box_w, box_h = 520, 170
+        box_x, box_y = (WIDTH - box_w) // 2, (HEIGHT - box_h) // 2
+        pygame.draw.rect(screen, (20, 28, 38), (box_x, box_y, box_w, box_h))
+        pygame.draw.rect(screen, (100, 180, 255), (box_x, box_y, box_w, box_h), 2)
+
+        screen.blit(large_font.render("Enter Rigol DS1054Z IP Address:", True, (255, 255, 255)), (box_x + 25, box_y + 20))
+
+        pygame.draw.rect(screen, (10, 15, 20), (box_x + 25, box_y + 62, box_w - 50, 42))
+        pygame.draw.rect(screen, (255, 220, 0), (box_x + 25, box_y + 62, box_w - 50, 42), 2)
+        screen.blit(large_font.render(ip_buffer + "_", True, (255, 220, 0)), (box_x + 38, box_y + 70))
+
+        if error_msg:
+            screen.blit(font.render(error_msg, True, (255, 100, 100)), (box_x + 25, box_y + 115))
+        else:
+            screen.blit(font.render("Press [ENTER] to connect & save | [ESC] Cancel", True, (170, 190, 210)), (box_x + 25, box_y + 115))
+
+    # Bottom status bar
+    pygame.draw.rect(screen, (25, 30, 40), (0, 600, WIDTH, 30))
+    screen.blit(font.render(status_text, True, (180, 220, 255)), (10, 607))
 
     pygame.display.flip()
-    klocka.tick(60)
+    clock.tick(60)
 
-# --- STÄDA UPP ---
-s.close()
+# --- CLEANUP ---
+if sock:
+    try:
+        sock.close()
+    except Exception:
+        pass
 pygame.quit()
